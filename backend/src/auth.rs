@@ -137,7 +137,7 @@ async fn callback(
 
     // Kick off a library sync in the background so the user lands on a
     // dashboard that's already populating instead of an empty one.
-    crate::sync::spawn_sync(state.clone(), saved.id);
+    crate::sync::spawn_sync(state.clone(), saved.id, None);
 
     let session_cookie = Cookie::build((SESSION_COOKIE, saved.id.to_string()))
         .http_only(true)

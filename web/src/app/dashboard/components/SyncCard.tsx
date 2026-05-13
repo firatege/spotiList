@@ -6,9 +6,11 @@ import { STAGE_LABEL, type SyncStatus } from "../types";
 export function SyncCard({
   sync,
   onResync,
+  onQuickSync,
 }: {
   sync: SyncStatus | null;
   onResync: () => void;
+  onQuickSync?: () => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -30,12 +32,22 @@ export function SyncCard({
             </span>
           )}
         </div>
-        <button
-          onClick={onResync}
-          className="rounded-full border border-emerald-700 text-emerald-300 px-3 py-1 text-xs hover:bg-emerald-900/30"
-        >
-          Resync
-        </button>
+        <div className="flex gap-2 flex-shrink-0">
+          {onQuickSync && (
+            <button
+              onClick={onQuickSync}
+              className="rounded-full border border-zinc-700 text-zinc-400 px-3 py-1 text-xs hover:bg-zinc-800/50"
+            >
+              Quick (200)
+            </button>
+          )}
+          <button
+            onClick={onResync}
+            className="rounded-full border border-emerald-700 text-emerald-300 px-3 py-1 text-xs hover:bg-emerald-900/30"
+          >
+            Resync
+          </button>
+        </div>
       </section>
     );
   }

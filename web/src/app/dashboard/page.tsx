@@ -373,13 +373,13 @@ function Dashboard() {
     [loadMoreLibrary],
   );
 
-  async function startSync(force = false) {
+  async function startSync(force = false, limit?: number) {
     try {
       const r = await fetch("/api/library/sync", {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ force }),
+        body: JSON.stringify({ force, ...(limit ? { limit } : {}) }),
       });
       if (r.ok) setSync(await r.json());
     } catch {
@@ -564,6 +564,7 @@ function Dashboard() {
           error={error}
           sync={sync}
           onResync={() => startSync(true)}
+          onQuickSync={() => startSync(true, 200)}
           vibe={vibe}
           setVibe={setVibe}
           generating={generating}

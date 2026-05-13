@@ -1,0 +1,322 @@
+---
+# Secret — credentials (edit values before apply)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: spoti-secrets
+  namespace: feb
+type: Opaque
+stringData:
+  SPOTIFY_CLIENT_ID: "b03a83ca1b1d4cd7bb2508328122ef32"
+  SPOTIFY_CLIENT_SECRET: "dd8cc3762f294dafb8463f1cde76b86f"
+  SPOTIFY_REDIRECT_URI: "https://spoti.byfeb.com/api/auth/callback"
+  WEB_URL_AFTER_LOGIN: "https://spoti.byfeb.com/dashboard"
+  SESSION_SECRET: "b9e5ca1833f4a05e82923c06b2e2ae32dd8a03f2c2eb241e294b9003f83a19e87a059c48923cc0eba91ec557036ad7af9e1c2d01205a349c2e2d21519cf3868e"
+  GETSONGBPM_API_KEY: "1c1a1f1925805c16a0fd0ab0cb96a24c"
+  LASTFM_API_KEY: "2b73aaf0ba140cf5cc333ade9e162162"
+---
+# Postgres PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spoti-pgdata
+  namespace: feb
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# HF model cache PVC
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: spoti-hf-cache
+  namespace: feb
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+# Postgres Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spoti-postgres
+  namespace: feb
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spoti-postgres
+  template:
+    metadata:
+      labels:
+        app: spoti-postgres
+    spec:
+      imagePullSecrets:
+        - name: hub-umceko-creds
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          env:
+            - name: POSTGRES_USER
+              value: spoti
+            - name: POSTGRES_PASSWORD
+              value: spoti
+            - name: POSTGRES_DB
+              value: spoti
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, spoti, -d, spoti]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: pgdata
+          persistentVolumeClaim:
+            claimName: spoti-pgdata
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spoti-postgres
+  namespace: feb
+spec:
+  selector:
+    app: spoti-postgres
+  ports:
+    - port: 5432
+---
+# Embedder Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spoti-embedder
+  namespace: feb
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spoti-embedder
+  template:
+    metadata:
+      labels:
+        app: spoti-embedder
+    spec:
+      imagePullSecrets:
+        - name: hub-umceko-creds
+      containers:
+        - name: embedder
+          image: hub.umceko.com/byfeb/spoti-embedder:nlp
+          env:
+            - name: HF_HUB_DISABLE_TELEMETRY
+              value: "1"
+          ports:
+            - containerPort: 8000
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            failureThreshold: 30
+          resources:
+            requests:
+              memory: 2Gi
+              cpu: 500m
+            limits:
+              memory: 4Gi
+      volumes:
+        - name: hf-cache
+          persistentVolumeClaim:
+            claimName: spoti-hf-cache
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spoti-embedder
+  namespace: feb
+spec:
+  selector:
+    app: spoti-embedder
+  ports:
+    - port: 8000
+---
+# YT-Scraper Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spoti-yt-scraper
+  namespace: feb
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spoti-yt-scraper
+  template:
+    metadata:
+      labels:
+        app: spoti-yt-scraper
+    spec:
+      imagePullSecrets:
+        - name: hub-umceko-creds
+      containers:
+        - name: yt-scraper
+          image: hub.umceko.com/byfeb/spoti-yt-scraper:nlp
+          ports:
+            - containerPort: 8001
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8001
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spoti-yt-scraper
+  namespace: feb
+spec:
+  selector:
+    app: spoti-yt-scraper
+  ports:
+    - port: 8001
+---
+# Backend Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spoti-backend
+  namespace: feb
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spoti-backend
+  template:
+    metadata:
+      labels:
+        app: spoti-backend
+    spec:
+      imagePullSecrets:
+        - name: hub-umceko-creds
+      containers:
+        - name: backend
+          image: hub.umceko.com/byfeb/spoti-backend:nlp
+          envFrom:
+            - secretRef:
+                name: spoti-secrets
+          env:
+            - name: DATABASE_URL
+              value: postgres://spoti:spoti@spoti-postgres:5432/spoti
+            - name: EMBEDDER_URL
+              value: http://spoti-embedder:8000
+            - name: YT_SCRAPER_URL
+              value: http://spoti-yt-scraper:8001
+            - name: BIND_ADDR
+              value: "0.0.0.0:8080"
+            - name: COOKIE_SECURE
+              value: "true"
+            - name: RUST_LOG
+              value: info,spoti_backend=debug
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spoti-backend
+  namespace: feb
+spec:
+  selector:
+    app: spoti-backend
+  ports:
+    - port: 8080
+---
+# Web Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spoti-web
+  namespace: feb
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spoti-web
+  template:
+    metadata:
+      labels:
+        app: spoti-web
+    spec:
+      imagePullSecrets:
+        - name: hub-umceko-creds
+      containers:
+        - name: web
+          image: hub.umceko.com/byfeb/spoti-web:nlp
+          env:
+            - name: BACKEND_URL
+              value: http://spoti-backend:8080
+          ports:
+            - containerPort: 3000
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spoti-web
+  namespace: feb
+spec:
+  selector:
+    app: spoti-web
+  ports:
+    - port: 3000
+---
+# Ingress
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: spoti-ingress
+  namespace: feb
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  tls:
+    - hosts:
+        - spoti.byfeb.com
+      secretName: spoti-byfeb-tls
+  rules:
+    - host: spoti.byfeb.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: spoti-web
+                port:
+                  number: 3000

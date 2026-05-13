@@ -51,6 +51,8 @@ pub struct SyncStatus {
 struct StartParams {
     #[serde(default)]
     force: bool,
+    /// Cap the number of tracks processed. Useful for quick test runs.
+    limit: Option<usize>,
 }
 
 async fn start(
@@ -59,13 +61,13 @@ async fn start(
     body: Option<Json<StartParams>>,
 ) -> AppResult<Json<SyncStatus>> {
     let user = current_user(&state, &jar).await?;
-    let force = body.map(|b| b.force).unwrap_or(false);
+    let params = body.map(|b| b.0).unwrap_or(StartParams { force: false, limit: None });
 
-    if !force && is_running(&state.db, user.id).await {
+    if !params.force && is_running(&state.db, user.id).await {
         return Ok(Json(read_status(&state.db, user.id).await?));
     }
 
-    spawn_sync(state.clone(), user.id);
+    spawn_sync(state.clone(), user.id, params.limit);
     // Brief moment so the spawned task can write the "running" row before
     // the caller polls.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -129,15 +131,15 @@ async fn read_status(pool: &Pool, user_id: Uuid) -> AppResult<SyncStatus> {
 
 /// Spawn a sync task. Public so the OAuth callback can kick it off after a
 /// fresh login without blocking the redirect.
-pub fn spawn_sync(state: AppState, user_id: Uuid) {
+pub fn spawn_sync(state: AppState, user_id: Uuid, limit: Option<usize>) {
     tokio::spawn(async move {
-        if let Err(e) = run_sync(state, user_id).await {
+        if let Err(e) = run_sync(state, user_id, limit).await {
             tracing::error!(error = %e, %user_id, "sync failed");
         }
     });
 }
 
-async fn run_sync(state: AppState, user_id: Uuid) -> anyhow::Result<()> {
+async fn run_sync(state: AppState, user_id: Uuid, limit: Option<usize>) -> anyhow::Result<()> {
     set_status(&state.db, user_id, "running", Some("starting"), 0, 0, None).await?;
     sqlx::query(
         "UPDATE sync_jobs SET started_at = now(), finished_at = NULL, error = NULL \
@@ -157,7 +159,10 @@ async fn run_sync(state: AppState, user_id: Uuid) -> anyhow::Result<()> {
     let token = ensure_fresh_token(&state, &mut user).await?;
 
     // Stage 1: fetch all liked from Spotify, upsert tracks + user_liked_tracks.
-    let liked_ids = stage_fetch_library(&state, user_id, &token).await?;
+    let mut liked_ids = stage_fetch_library(&state, user_id, &token).await?;
+    if let Some(n) = limit {
+        liked_ids.truncate(n);
+    }
 
     // Stage 2: fetch Last.fm tags for any tracks missing in cache.
     stage_fetch_tags(&state, user_id, &liked_ids).await?;
