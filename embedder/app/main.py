@@ -14,10 +14,25 @@ MODEL_NAME = os.getenv("MODEL_NAME", "sentence-transformers/all-MiniLM-L6-v2")
 EMOTION_MODEL = os.getenv(
     "EMOTION_MODEL", "j-hartmann/emotion-english-distilroberta-base"
 )
+THEME_MODEL = os.getenv("THEME_MODEL", "facebook/bart-large-mnli")
 
 EMOTION_LABELS = ["joy", "sadness", "anger", "fear", "surprise", "disgust", "neutral"]
+# Frozen — the order is mirrored by `track_theme` table columns in migration
+# 0009. Adding a label requires a new column; renaming requires a migration.
+THEME_LABELS = [
+    "heartbreak",
+    "love",
+    "party",
+    "protest",
+    "spiritual",
+    "nostalgia",
+    "loneliness",
+    "rebellion",
+    "hope",
+    "loss",
+]
 
-state: dict[str, Any] = {"model": None, "emotion": None}
+state: dict[str, Any] = {"model": None, "emotion": None, "theme": None}
 
 
 @asynccontextmanager
@@ -30,9 +45,14 @@ async def lifespan(_: FastAPI):
         truncation=True,
         max_length=256,
     )
+    state["theme"] = pipeline(
+        "zero-shot-classification",
+        model=THEME_MODEL,
+    )
     yield
     state["model"] = None
     state["emotion"] = None
+    state["theme"] = None
 
 
 app = FastAPI(title="spoti embedder", lifespan=lifespan)
@@ -148,4 +168,45 @@ def emotion(req: EmotionRequest):
         labels=EMOTION_LABELS,
         per_text=per_text,
         aggregate=agg.tolist(),
+    )
+
+
+class ThemeRequest(BaseModel):
+    # Lyrics or any text describing the song. The caller is expected to
+    # truncate to a reasonable length (BART tokenizer hard-caps at 1024).
+    text: str = Field(..., min_length=1)
+
+
+class ThemeResponse(BaseModel):
+    model: str
+    labels: List[str]
+    scores: List[float]
+
+
+@app.post("/theme", response_model=ThemeResponse)
+def theme(req: ThemeRequest):
+    clf = state["theme"]
+    assert clf is not None, "theme model not loaded"
+
+    # BART tokenizer hard-caps at 1024 tokens; truncate the raw text to a
+    # safe character count so we don't hit "sequence length" errors. ~4 chars
+    # per token average; 3500 chars ≈ ~900 tokens leaves headroom for the
+    # hypothesis template.
+    text = req.text[:3500]
+
+    raw = clf(
+        text,
+        candidate_labels=THEME_LABELS,
+        hypothesis_template="This song is about {}.",
+        multi_label=True,
+    )
+    # raw["labels"] is sorted by score; we re-align to THEME_LABELS order so
+    # downstream callers can index by position.
+    by_label = dict(zip(raw["labels"], raw["scores"]))
+    scores = [float(by_label.get(lbl, 0.0)) for lbl in THEME_LABELS]
+
+    return ThemeResponse(
+        model=THEME_MODEL,
+        labels=THEME_LABELS,
+        scores=scores,
     )

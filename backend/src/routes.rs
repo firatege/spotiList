@@ -15,6 +15,7 @@ pub fn router(state: AppState) -> Router {
         .route("/tracks/:id", get(get_track))
         .route("/tracks/:id/similar", get(similar_tracks))
         .route("/tracks/:id/emotion", post(track_emotion))
+        .route("/tracks/:id/theme", post(track_theme))
         .merge(crate::auth::router())
         .merge(crate::me::router())
         .merge(crate::playlists::router())
@@ -285,6 +286,60 @@ struct EmotionResponseDto {
     disgust: f32,
     neutral: f32,
     comment_count: i32,
+}
+
+#[derive(Debug, Serialize)]
+struct ThemeResponseDto {
+    spotify_track_id: String,
+    heartbreak: f32,
+    love: f32,
+    party: f32,
+    protest: f32,
+    spiritual: f32,
+    nostalgia: f32,
+    loneliness: f32,
+    rebellion: f32,
+    hope: f32,
+    loss: f32,
+    had_lyrics: bool,
+}
+
+async fn track_theme(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ThemeResponseDto>> {
+    // Ensure the track row exists so the FK on track_theme is satisfied.
+    let meta = match load_cached_track(&state, &id).await? {
+        Some(m) => m,
+        None => upstream_track_meta(&state, &id).await?,
+    };
+
+    // Sync pre-populates lyrics; on this debug path we trigger a lookup
+    // ourselves so callers don't have to chain GET /tracks/:id first.
+    let primary_artist = meta.artists.first().cloned().unwrap_or_default();
+    let duration_secs = (meta.duration_ms.unwrap_or(0) / 1000).max(0) as u64;
+    let _ = state
+        .lyrics
+        .lookup_cached(&id, &primary_artist, &meta.name, Some(&meta.album), duration_secs)
+        .await;
+
+    let vec = state.themes.ensure_theme(&id).await?.ok_or_else(|| {
+        AppError::NotFound(format!("no usable lyrics for {id}"))
+    })?;
+    Ok(Json(ThemeResponseDto {
+        spotify_track_id: id,
+        heartbreak: vec.heartbreak,
+        love: vec.love,
+        party: vec.party,
+        protest: vec.protest,
+        spiritual: vec.spiritual,
+        nostalgia: vec.nostalgia,
+        loneliness: vec.loneliness,
+        rebellion: vec.rebellion,
+        hope: vec.hope,
+        loss: vec.loss,
+        had_lyrics: vec.had_lyrics,
+    }))
 }
 
 async fn track_emotion(

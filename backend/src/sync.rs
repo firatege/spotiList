@@ -26,7 +26,9 @@ use crate::AppState;
 
 const SPOTIFY_API: &str = "https://api.spotify.com/v1";
 const TAG_FETCH_CONCURRENCY: usize = 8;
+const LYRICS_FETCH_CONCURRENCY: usize = 4;
 const EMOTION_FETCH_CONCURRENCY: usize = 4;
+const THEME_FETCH_CONCURRENCY: usize = 4;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -160,13 +162,22 @@ async fn run_sync(state: AppState, user_id: Uuid) -> anyhow::Result<()> {
     // Stage 2: fetch Last.fm tags for any tracks missing in cache.
     stage_fetch_tags(&state, user_id, &liked_ids).await?;
 
-    // Stage 3: embed any tracks missing in embeddings cache.
+    // Stage 3: fetch lyrics for any tracks missing in cache. Needed
+    // upfront (rather than lazily on track-detail) so the theme stage
+    // below has data to classify.
+    stage_fetch_lyrics(&state, user_id, &liked_ids).await?;
+
+    // Stage 4: embed any tracks missing in embeddings cache.
     stage_embed(&state, user_id, &liked_ids).await?;
 
-    // Stage 4: fetch YouTube comment-derived emotion for any tracks not yet
+    // Stage 5: fetch YouTube comment-derived emotion for any tracks not yet
     // cached. Failures are logged-and-continued; ensure_emotion writes a
     // sentinel row on misses so we don't retry forever.
     stage_fetch_emotion(&state, user_id, &liked_ids).await?;
+
+    // Stage 6: zero-shot theme classification over cached lyrics. Tracks
+    // without usable lyrics get a `had_lyrics = false` sentinel.
+    stage_fetch_themes(&state, user_id, &liked_ids).await?;
 
     // Done.
     sqlx::query(
@@ -522,6 +533,102 @@ async fn stage_embed(
     Ok(())
 }
 
+async fn stage_fetch_lyrics(
+    state: &AppState,
+    user_id: Uuid,
+    ids: &[String],
+) -> anyhow::Result<()> {
+    set_status(
+        &state.db,
+        user_id,
+        "running",
+        Some("fetching_lyrics"),
+        0,
+        ids.len() as i32,
+        None,
+    )
+    .await?;
+
+    let cached: Vec<String> = sqlx::query_scalar(
+        "SELECT spotify_track_id FROM track_lyrics WHERE spotify_track_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&state.db)
+    .await?;
+    let cached_set: std::collections::HashSet<String> = cached.into_iter().collect();
+    let missing: Vec<String> = ids
+        .iter()
+        .filter(|id| !cached_set.contains(*id))
+        .cloned()
+        .collect();
+
+    let already = (ids.len() - missing.len()) as i32;
+    update_progress(
+        &state.db,
+        user_id,
+        "fetching_lyrics",
+        already,
+        ids.len() as i32,
+    )
+    .await?;
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let track_meta = load_track_meta_with_album(&state.db, &missing).await?;
+    let lyrics = state.lyrics.clone();
+    let pool = state.db.clone();
+    let total = ids.len() as i32;
+    let already_arc = Arc::new(std::sync::atomic::AtomicI32::new(already));
+
+    let s = stream::iter(missing.into_iter())
+        .map(|id| {
+            let lyrics = lyrics.clone();
+            let pool = pool.clone();
+            let already_arc = already_arc.clone();
+            let meta = track_meta.get(&id).cloned();
+            async move {
+                if let Some((artist, name, album, duration_sec)) = meta {
+                    let duration = duration_sec.map(|d| d as u64).unwrap_or(0);
+                    // lookup_cached writes through on miss (including a
+                    // null-content row for "tried, no lyrics") so we don't
+                    // need to handle the result here.
+                    let _ = lyrics
+                        .lookup_cached(&id, &artist, &name, Some(&album), duration)
+                        .await;
+                }
+                let done = already_arc
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if done % 10 == 0 || done == total {
+                    let _ =
+                        update_progress(&pool, user_id, "fetching_lyrics", done, total).await;
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+        })
+        .buffer_unordered(LYRICS_FETCH_CONCURRENCY);
+
+    futures::pin_mut!(s);
+    while let Some(res) = s.next().await {
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "lyrics fetch error (continuing)");
+        }
+    }
+
+    let final_total = ids.len() as i32;
+    update_progress(
+        &state.db,
+        user_id,
+        "fetching_lyrics",
+        final_total,
+        final_total,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn stage_fetch_emotion(
     state: &AppState,
     user_id: Uuid,
@@ -621,6 +728,124 @@ async fn stage_fetch_emotion(
     )
     .await?;
     Ok(())
+}
+
+async fn stage_fetch_themes(
+    state: &AppState,
+    user_id: Uuid,
+    ids: &[String],
+) -> anyhow::Result<()> {
+    set_status(
+        &state.db,
+        user_id,
+        "running",
+        Some("fetching_themes"),
+        0,
+        ids.len() as i32,
+        None,
+    )
+    .await?;
+
+    let cached: Vec<String> = sqlx::query_scalar(
+        "SELECT spotify_track_id FROM track_theme WHERE spotify_track_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&state.db)
+    .await?;
+    let cached_set: std::collections::HashSet<String> = cached.into_iter().collect();
+    let missing: Vec<String> = ids
+        .iter()
+        .filter(|id| !cached_set.contains(*id))
+        .cloned()
+        .collect();
+
+    let already = (ids.len() - missing.len()) as i32;
+    update_progress(
+        &state.db,
+        user_id,
+        "fetching_themes",
+        already,
+        ids.len() as i32,
+    )
+    .await?;
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let themes = state.themes.clone();
+    let pool = state.db.clone();
+    let total = ids.len() as i32;
+    let already_arc = Arc::new(std::sync::atomic::AtomicI32::new(already));
+
+    let s = stream::iter(missing.into_iter())
+        .map(|id| {
+            let themes = themes.clone();
+            let pool = pool.clone();
+            let already_arc = already_arc.clone();
+            async move {
+                if let Err(e) = themes.ensure_theme(&id).await {
+                    tracing::warn!(track_id = %id, error = %e, "theme classify failed (continuing)");
+                }
+                let done = already_arc
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if done % 5 == 0 || done == total {
+                    let _ =
+                        update_progress(&pool, user_id, "fetching_themes", done, total).await;
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+        })
+        .buffer_unordered(THEME_FETCH_CONCURRENCY);
+
+    futures::pin_mut!(s);
+    while let Some(res) = s.next().await {
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "theme stage error (continuing)");
+        }
+    }
+
+    let final_total = ids.len() as i32;
+    update_progress(
+        &state.db,
+        user_id,
+        "fetching_themes",
+        final_total,
+        final_total,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Variant of `load_track_meta_full` that also includes the album name —
+/// needed for LRCLIB's `/get` exact-match lookup.
+async fn load_track_meta_with_album(
+    pool: &Pool,
+    ids: &[String],
+) -> anyhow::Result<std::collections::HashMap<String, (String, String, String, Option<i32>)>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT spotify_track_id, name, artists, album, duration_ms FROM tracks \
+         WHERE spotify_track_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out = std::collections::HashMap::with_capacity(rows.len());
+    for r in rows {
+        let id: String = r.try_get("spotify_track_id")?;
+        let name: String = r.try_get("name")?;
+        let artists: Vec<String> = r.try_get("artists")?;
+        let album: String = r.try_get("album")?;
+        let duration_ms: Option<i32> = r.try_get("duration_ms").ok().flatten();
+        let primary = artists.first().cloned().unwrap_or_default();
+        let duration_sec = duration_ms.map(|ms| (ms / 1000).max(1));
+        out.insert(id, (primary, name, album, duration_sec));
+    }
+    Ok(out)
 }
 
 /// Like `load_track_meta` but also includes duration in seconds, needed for

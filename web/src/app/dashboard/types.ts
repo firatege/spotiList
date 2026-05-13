@@ -88,8 +88,10 @@ export type SyncStatus = {
     | "starting"
     | "fetching_library"
     | "fetching_tags"
+    | "fetching_lyrics"
     | "embedding"
     | "fetching_emotion"
+    | "fetching_themes"
     | null;
   progress: number;
   total: number;
@@ -131,6 +133,8 @@ export const STAGE_LABEL: Record<NonNullable<SyncStatus["stage"]>, string> = {
   starting: "Starting up",
   fetching_library: "Fetching your liked songs",
   fetching_tags: "Looking up genres",
+  fetching_lyrics: "Fetching lyrics",
   embedding: "Computing embeddings",
   fetching_emotion: "Listening to YouTube comments",
+  fetching_themes: "Reading lyrical themes",
 };
