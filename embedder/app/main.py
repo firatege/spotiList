@@ -3,6 +3,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any, List, Optional
 
+import hdbscan
 import numpy as np
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
@@ -71,14 +72,24 @@ class EmbedResponse(BaseModel):
 
 class ClusterRequest(BaseModel):
     embeddings: List[List[float]] = Field(..., min_length=2)
+    # "hdbscan" finds clusters by density and produces a noise label (-1) for
+    # outliers; "kmeans" forces every point into a centroid. Default hdbscan.
+    algorithm: str = Field(default="hdbscan", pattern="^(hdbscan|kmeans)$")
+    # kmeans-only
     k: Optional[int] = Field(default=None, ge=2, le=50)
     target_per_cluster: int = Field(default=25, ge=5, le=100)
+    # hdbscan-only
+    min_cluster_size: int = Field(default=8, ge=2, le=200)
+    min_samples: Optional[int] = Field(default=None, ge=1, le=200)
 
 
 class ClusterResponse(BaseModel):
     k: int
+    algorithm: str
     labels: List[int]
     centroids: List[List[float]]
+    # Number of tracks placed in the noise (-1) bucket. Always 0 for kmeans.
+    noise_count: int
 
 
 @app.get("/health")
@@ -107,19 +118,62 @@ def embed(req: EmbedRequest):
 def cluster(req: ClusterRequest):
     x = np.asarray(req.embeddings, dtype=np.float32)
     n = x.shape[0]
-    if req.k is not None:
-        k = max(2, min(req.k, n - 1))
-    else:
-        # ceil(n / target_per_cluster), clamped to [3, 15]
-        k = max(3, min(15, math.ceil(n / req.target_per_cluster)))
-        k = min(k, n - 1)
 
-    km = KMeans(n_clusters=k, n_init=10, random_state=42)
-    labels = km.fit_predict(x)
+    if req.algorithm == "kmeans":
+        if req.k is not None:
+            k = max(2, min(req.k, n - 1))
+        else:
+            # ceil(n / target_per_cluster), clamped to [3, 15]
+            k = max(3, min(15, math.ceil(n / req.target_per_cluster)))
+            k = min(k, n - 1)
+        km = KMeans(n_clusters=k, n_init=10, random_state=42)
+        labels = km.fit_predict(x)
+        return ClusterResponse(
+            k=k,
+            algorithm="kmeans",
+            labels=labels.tolist(),
+            centroids=km.cluster_centers_.tolist(),
+            noise_count=0,
+        )
+
+    # HDBSCAN: density-based, automatic k, points that don't belong to any
+    # dense region land in label -1 (Wildcards / outliers).
+    min_cluster_size = max(2, min(req.min_cluster_size, n - 1))
+    clusterer = hdbscan.HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        min_samples=req.min_samples,
+        metric="euclidean",
+    )
+    labels_arr = clusterer.fit_predict(x)
+    unique_labels = sorted({int(l) for l in labels_arr if int(l) >= 0})
+
+    # If HDBSCAN produced 0 clusters (everything is noise), fall back to a
+    # small k-means so the user gets *something* rather than one giant
+    # Wildcards bucket.
+    if not unique_labels:
+        k = max(3, min(6, n - 1))
+        km = KMeans(n_clusters=k, n_init=10, random_state=42)
+        labels = km.fit_predict(x)
+        return ClusterResponse(
+            k=k,
+            algorithm="kmeans-fallback",
+            labels=labels.tolist(),
+            centroids=km.cluster_centers_.tolist(),
+            noise_count=0,
+        )
+
+    centroids: List[List[float]] = []
+    for label in unique_labels:
+        mask = labels_arr == label
+        centroids.append(x[mask].mean(axis=0).tolist())
+
+    noise_count = int((labels_arr == -1).sum())
     return ClusterResponse(
-        k=k,
-        labels=labels.tolist(),
-        centroids=km.cluster_centers_.tolist(),
+        k=len(unique_labels),
+        algorithm="hdbscan",
+        labels=[int(l) for l in labels_arr],
+        centroids=centroids,
+        noise_count=noise_count,
     )
 
 

@@ -45,6 +45,15 @@ pub struct UserLibrary {
     pub tracks: Vec<TrackLite>,
     pub embeddings: HashMap<String, Vec<f32>>,
     pub tags: HashMap<String, Vec<String>>,
+    /// 7-D emotion vector per track. Only includes tracks with a positive
+    /// (comment_count >= 0) row in `track_emotion`. Sentinels are filtered.
+    pub emotions: HashMap<String, [f32; 7]>,
+    /// 10-D theme vector per track. Only includes tracks with `had_lyrics =
+    /// true`. Sentinels are filtered.
+    pub themes: HashMap<String, [f32; 10]>,
+    /// Normalized BPM in [0, 1] (clamped 40–200, then mapped linearly).
+    /// Missing for tracks with no GetSongBPM row.
+    pub bpm_norm: HashMap<String, f32>,
     pub stored_model: String,
 }
 
@@ -118,10 +127,37 @@ pub async fn ensure_user_library(state: &AppState, user: &User) -> AppResult<Use
             .map_err(|e| AppError::Internal(e.into()))?
     };
 
+    let emotions = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        load_emotions(&state.db, &ids)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+    };
+
+    let themes = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        load_themes(&state.db, &ids)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+    };
+
+    let bpm_norm = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        load_bpm_norm(&state.db, &ids)
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?
+    };
+
     Ok(UserLibrary {
         tracks,
         embeddings,
         tags,
+        emotions,
+        themes,
+        bpm_norm,
         stored_model,
     })
 }
@@ -141,6 +177,93 @@ async fn load_tags(
         let id: String = r.try_get("spotify_track_id")?;
         let tags: Vec<String> = r.try_get("tags")?;
         out.insert(id, tags);
+    }
+    Ok(out)
+}
+
+async fn load_emotions(
+    pool: &crate::db::Pool,
+    ids: &[String],
+) -> sqlx::Result<HashMap<String, [f32; 7]>> {
+    // comment_count < 0 is the sentinel for "we tried, no useful YT data" —
+    // skip those so they don't pollute the vibe vector with zeros.
+    let rows = sqlx::query(
+        "SELECT spotify_track_id, joy, sadness, anger, fear, surprise, disgust, neutral \
+         FROM track_emotion \
+         WHERE spotify_track_id = ANY($1) AND comment_count >= 0",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let id: String = r.try_get("spotify_track_id")?;
+        let v: [f32; 7] = [
+            r.try_get("joy")?,
+            r.try_get("sadness")?,
+            r.try_get("anger")?,
+            r.try_get("fear")?,
+            r.try_get("surprise")?,
+            r.try_get("disgust")?,
+            r.try_get("neutral")?,
+        ];
+        out.insert(id, v);
+    }
+    Ok(out)
+}
+
+async fn load_themes(
+    pool: &crate::db::Pool,
+    ids: &[String],
+) -> sqlx::Result<HashMap<String, [f32; 10]>> {
+    let rows = sqlx::query(
+        "SELECT spotify_track_id, heartbreak, love, party, protest, spiritual, \
+                nostalgia, loneliness, rebellion, hope, loss \
+         FROM track_theme \
+         WHERE spotify_track_id = ANY($1) AND had_lyrics = true",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let id: String = r.try_get("spotify_track_id")?;
+        let v: [f32; 10] = [
+            r.try_get("heartbreak")?,
+            r.try_get("love")?,
+            r.try_get("party")?,
+            r.try_get("protest")?,
+            r.try_get("spiritual")?,
+            r.try_get("nostalgia")?,
+            r.try_get("loneliness")?,
+            r.try_get("rebellion")?,
+            r.try_get("hope")?,
+            r.try_get("loss")?,
+        ];
+        out.insert(id, v);
+    }
+    Ok(out)
+}
+
+async fn load_bpm_norm(
+    pool: &crate::db::Pool,
+    ids: &[String],
+) -> sqlx::Result<HashMap<String, f32>> {
+    let rows = sqlx::query(
+        "SELECT spotify_track_id, tempo FROM track_bpm \
+         WHERE spotify_track_id = ANY($1) AND tempo IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let id: String = r.try_get("spotify_track_id")?;
+        let tempo: f32 = r.try_get("tempo")?;
+        // Clamp to a sensible BPM range; map to [0, 1].
+        let clamped = tempo.clamp(40.0, 200.0);
+        let norm = (clamped - 40.0) / 160.0;
+        out.insert(id, norm);
     }
     Ok(out)
 }
