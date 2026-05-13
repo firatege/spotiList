@@ -1,5 +1,6 @@
 import math
 import os
+from collections import Counter
 from contextlib import asynccontextmanager
 from typing import Any, List, Optional
 
@@ -223,6 +224,50 @@ def emotion(req: EmotionRequest):
         per_text=per_text,
         aggregate=agg.tolist(),
     )
+
+
+class NameClustersRequest(BaseModel):
+    # Each inner list = flat tag list for all tracks in that cluster.
+    clusters: List[List[str]] = Field(..., min_length=1)
+    top_k: int = Field(default=3, ge=1, le=10)
+
+
+class ClusterName(BaseModel):
+    terms: List[str]
+    name: str
+
+
+class NameClustersResponse(BaseModel):
+    names: List[ClusterName]
+
+
+@app.post("/name-clusters", response_model=NameClustersResponse)
+def name_clusters(req: NameClustersRequest):
+    n = len(req.clusters)
+    cluster_counts = [Counter(tags) for tags in req.clusters]
+    cluster_totals = [sum(c.values()) or 1 for c in cluster_counts]
+
+    # Document frequency: how many clusters contain each term.
+    df: Counter = Counter()
+    for c in cluster_counts:
+        for term in c:
+            df[term] += 1
+
+    names: List[ClusterName] = []
+    for i, (counts, total) in enumerate(zip(cluster_counts, cluster_totals)):
+        if not counts:
+            names.append(ClusterName(terms=[], name=f"Cluster {i + 1}"))
+            continue
+        scores = {}
+        for term, freq in counts.items():
+            tf = freq / total
+            # Smoothed IDF so single-cluster terms still score well.
+            idf = math.log((n + 1) / (df[term] + 1)) + 1
+            scores[term] = tf * idf
+        top = sorted(scores, key=scores.__getitem__, reverse=True)[: req.top_k]
+        names.append(ClusterName(terms=top, name=" · ".join(top)))
+
+    return NameClustersResponse(names=names)
 
 
 class ThemeRequest(BaseModel):

@@ -169,12 +169,44 @@ async fn regenerate(
     let mut sorted_labels: Vec<i32> = groups.keys().copied().collect();
     sorted_labels.sort_by_key(|l| (*l == WILDCARDS_LABEL, *l));
 
+    // Name real clusters via c-TF-IDF on their tag corpora (one call to /name-clusters).
+    let real_labels: Vec<i32> = sorted_labels
+        .iter()
+        .copied()
+        .filter(|l| *l != WILDCARDS_LABEL)
+        .collect();
+    let cluster_tag_lists: Vec<Vec<String>> = real_labels
+        .iter()
+        .map(|label| {
+            groups[label]
+                .iter()
+                .flat_map(|i| lib.tags.get(&ordered[*i].0).cloned().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    let ctfidf_names = state
+        .embedder
+        .name_clusters(&cluster_tag_lists, 3)
+        .await
+        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    // Map label → c-TF-IDF name string.
+    let label_to_name: HashMap<i32, String> = real_labels
+        .iter()
+        .zip(ctfidf_names.names.iter())
+        .map(|(label, cn)| {
+            let nm = if cn.name.is_empty() {
+                format!("Cluster {}", label + 1)
+            } else {
+                cn.name.clone()
+            };
+            (*label, nm)
+        })
+        .collect();
+
     for label in sorted_labels {
         let indices = &groups[&label];
         let cluster_tracks: Vec<&TrackLite> =
             indices.iter().map(|i| ordered[*i].1).collect();
-        let cluster_ids: Vec<String> =
-            indices.iter().map(|i| ordered[*i].0.clone()).collect();
 
         let is_wildcards = label == WILDCARDS_LABEL;
         let (name, description) = if is_wildcards {
@@ -186,12 +218,10 @@ async fn regenerate(
                 ),
             )
         } else {
-            let top_tags = top_tags_in_cluster(&cluster_ids, &lib.tags, 3);
-            let nm = if top_tags.is_empty() {
-                format!("Cluster {}", label + 1)
-            } else {
-                top_tags.join(" · ")
-            };
+            let nm = label_to_name
+                .get(&label)
+                .cloned()
+                .unwrap_or_else(|| format!("Cluster {}", label + 1));
             (
                 nm,
                 format!(
@@ -537,23 +567,6 @@ fn row_to_track(r: sqlx::postgres::PgRow) -> AppResult<TrackOut> {
     })
 }
 
-fn top_tags_in_cluster(
-    track_ids: &[String],
-    tags: &HashMap<String, Vec<String>>,
-    limit: usize,
-) -> Vec<String> {
-    let mut counts: HashMap<String, u32> = HashMap::new();
-    for id in track_ids {
-        if let Some(tag_list) = tags.get(id) {
-            for t in tag_list {
-                *counts.entry(t.to_lowercase()).or_insert(0) += 1;
-            }
-        }
-    }
-    let mut sorted: Vec<(String, u32)> = counts.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    sorted.into_iter().take(limit).map(|(t, _)| t).collect()
-}
 
 #[derive(Debug, Deserialize)]
 struct ClusterResponse {
