@@ -18,7 +18,7 @@ RUN pip install -r requirements.txt
 COPY app ./app
 
 # Pre-download the models so first request isn't slow
-ARG MODEL_NAME=sentence-transformers/all-MiniLM-L6-v2
+ARG MODEL_NAME=sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
 ARG EMOTION_MODEL=j-hartmann/emotion-english-distilroberta-base
 ARG THEME_MODEL=facebook/bart-large-mnli
 ENV MODEL_NAME=${MODEL_NAME} \

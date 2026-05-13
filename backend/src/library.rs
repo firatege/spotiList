@@ -14,7 +14,7 @@ use crate::AppState;
 
 /// Bumped whenever the embedding text format changes — appended to the
 /// embedder model id before caching so older entries get refreshed lazily.
-pub const TEXT_VERSION: &str = "v3-cache";
+pub const TEXT_VERSION: &str = "v4-cache";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrackLite {
