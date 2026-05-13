@@ -47,6 +47,11 @@ impl YoutubeClient {
 
     /// Top-level: returns the emotion vector for a track, computing it
     /// (match → comments → emotion) and caching at every step.
+    ///
+    /// Negative results (no YouTube match or no comments) are persisted as
+    /// sentinel rows with `comment_count = -1` so subsequent calls don't
+    /// re-hit the upstream pipeline. Sentinels are sticky for now; a future
+    /// sweep can age them out via the `track_emotion_sentinel_idx` index.
     pub async fn ensure_emotion(
         &self,
         spotify_track_id: &str,
@@ -55,6 +60,9 @@ impl YoutubeClient {
         duration_sec: Option<i32>,
     ) -> AppResult<Option<EmotionVec>> {
         if let Some(cached) = self.cached_emotion(spotify_track_id).await? {
+            if cached.comment_count < 0 {
+                return Ok(None);
+            }
             return Ok(Some(cached));
         }
 
@@ -63,11 +71,15 @@ impl YoutubeClient {
             .await?
         {
             Some(v) => v,
-            None => return Ok(None),
+            None => {
+                self.store_sentinel(spotify_track_id).await?;
+                return Ok(None);
+            }
         };
 
         let comments = self.ensure_comments(&video_id).await?;
         if comments.is_empty() {
+            self.store_sentinel(spotify_track_id).await?;
             return Ok(None);
         }
 
@@ -236,6 +248,23 @@ impl YoutubeClient {
             neutral: r.get("neutral"),
             comment_count: r.get("comment_count"),
         }))
+    }
+
+    /// Persist a sentinel emotion row for a track we couldn't process. Uses
+    /// `comment_count = -1` as the sentinel marker, scores all zero. Callers
+    /// check `cached.comment_count < 0` to treat as cached miss.
+    async fn store_sentinel(&self, id: &str) -> sqlx::Result<()> {
+        let sentinel = EmotionVec {
+            joy: 0.0,
+            sadness: 0.0,
+            anger: 0.0,
+            fear: 0.0,
+            surprise: 0.0,
+            disgust: 0.0,
+            neutral: 0.0,
+            comment_count: -1,
+        };
+        self.store_emotion(id, &sentinel).await
     }
 
     async fn store_emotion(&self, id: &str, e: &EmotionVec) -> sqlx::Result<()> {

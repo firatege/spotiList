@@ -26,6 +26,7 @@ use crate::AppState;
 
 const SPOTIFY_API: &str = "https://api.spotify.com/v1";
 const TAG_FETCH_CONCURRENCY: usize = 8;
+const EMOTION_FETCH_CONCURRENCY: usize = 4;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -161,6 +162,11 @@ async fn run_sync(state: AppState, user_id: Uuid) -> anyhow::Result<()> {
 
     // Stage 3: embed any tracks missing in embeddings cache.
     stage_embed(&state, user_id, &liked_ids).await?;
+
+    // Stage 4: fetch YouTube comment-derived emotion for any tracks not yet
+    // cached. Failures are logged-and-continued; ensure_emotion writes a
+    // sentinel row on misses so we don't retry forever.
+    stage_fetch_emotion(&state, user_id, &liked_ids).await?;
 
     // Done.
     sqlx::query(
@@ -514,6 +520,136 @@ async fn stage_embed(
     }
 
     Ok(())
+}
+
+async fn stage_fetch_emotion(
+    state: &AppState,
+    user_id: Uuid,
+    ids: &[String],
+) -> anyhow::Result<()> {
+    set_status(
+        &state.db,
+        user_id,
+        "running",
+        Some("fetching_emotion"),
+        0,
+        ids.len() as i32,
+        None,
+    )
+    .await?;
+
+    // Either positive (comment_count >= 0) or sentinel (comment_count = -1)
+    // rows count as "already processed" — we don't retry sentinels here.
+    let cached: Vec<String> = sqlx::query_scalar(
+        "SELECT spotify_track_id FROM track_emotion WHERE spotify_track_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&state.db)
+    .await?;
+    let cached_set: std::collections::HashSet<String> = cached.into_iter().collect();
+    let missing: Vec<String> = ids
+        .iter()
+        .filter(|id| !cached_set.contains(*id))
+        .cloned()
+        .collect();
+
+    let already = (ids.len() - missing.len()) as i32;
+    update_progress(
+        &state.db,
+        user_id,
+        "fetching_emotion",
+        already,
+        ids.len() as i32,
+    )
+    .await?;
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let track_meta = load_track_meta_full(&state.db, &missing).await?;
+    let youtube = state.youtube.clone();
+    let pool = state.db.clone();
+    let total = ids.len() as i32;
+    let already_arc = Arc::new(std::sync::atomic::AtomicI32::new(already));
+
+    let s = stream::iter(missing.into_iter())
+        .map(|id| {
+            let youtube = youtube.clone();
+            let pool = pool.clone();
+            let already_arc = already_arc.clone();
+            let meta = track_meta.get(&id).cloned();
+            async move {
+                let Some((artist, name, duration_sec)) = meta else {
+                    return Ok::<(), anyhow::Error>(());
+                };
+                // ensure_emotion handles its own caching, including the
+                // sentinel write on miss. Errors here are network/upstream
+                // failures we shouldn't let kill the whole sync.
+                if let Err(e) = youtube
+                    .ensure_emotion(&id, &name, &artist, duration_sec)
+                    .await
+                {
+                    tracing::warn!(track_id = %id, error = %e, "emotion fetch failed (continuing)");
+                }
+                let done = already_arc
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if done % 5 == 0 || done == total {
+                    let _ =
+                        update_progress(&pool, user_id, "fetching_emotion", done, total).await;
+                }
+                Ok(())
+            }
+        })
+        .buffer_unordered(EMOTION_FETCH_CONCURRENCY);
+
+    futures::pin_mut!(s);
+    while let Some(res) = s.next().await {
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "emotion stage error (continuing)");
+        }
+    }
+
+    let final_total = ids.len() as i32;
+    update_progress(
+        &state.db,
+        user_id,
+        "fetching_emotion",
+        final_total,
+        final_total,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Like `load_track_meta` but also includes duration in seconds, needed for
+/// the YouTube matcher to score candidates against the expected track length.
+async fn load_track_meta_full(
+    pool: &Pool,
+    ids: &[String],
+) -> anyhow::Result<std::collections::HashMap<String, (String, String, Option<i32>)>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = sqlx::query(
+        "SELECT spotify_track_id, name, artists, duration_ms FROM tracks \
+         WHERE spotify_track_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out = std::collections::HashMap::with_capacity(rows.len());
+    for r in rows {
+        let id: String = r.try_get("spotify_track_id")?;
+        let name: String = r.try_get("name")?;
+        let artists: Vec<String> = r.try_get("artists")?;
+        let duration_ms: Option<i32> = r.try_get("duration_ms").ok().flatten();
+        let primary = artists.first().cloned().unwrap_or_default();
+        let duration_sec = duration_ms.map(|ms| (ms / 1000).max(1));
+        out.insert(id, (primary, name, duration_sec));
+    }
+    Ok(out)
 }
 
 async fn load_track_meta(
