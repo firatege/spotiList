@@ -82,6 +82,9 @@ class ClusterRequest(BaseModel):
     # hdbscan-only
     min_cluster_size: int = Field(default=8, ge=2, le=200)
     min_samples: Optional[int] = Field(default=None, ge=1, le=200)
+    # When True, HDBSCAN noise points (-1) are reassigned to the nearest
+    # cluster centroid instead of staying in the Wildcards bucket.
+    reassign_noise: bool = Field(default=False)
 
 
 class ClusterResponse(BaseModel):
@@ -169,6 +172,22 @@ def cluster(req: ClusterRequest):
         centroids.append(x[mask].mean(axis=0).tolist())
 
     noise_count = int((labels_arr == -1).sum())
+
+    # Reassign noise points to nearest cluster centroid so nothing ends up
+    # stranded in the Wildcards bucket.
+    if req.reassign_noise and noise_count > 0:
+        centroids_arr = np.asarray(centroids, dtype=np.float32)
+        for i in range(len(labels_arr)):
+            if labels_arr[i] == -1:
+                dists = np.linalg.norm(centroids_arr - x[i], axis=1)
+                labels_arr[i] = unique_labels[int(np.argmin(dists))]
+        noise_count = 0
+        # Recompute centroids after reassignment.
+        centroids = []
+        for label in unique_labels:
+            mask = labels_arr == label
+            centroids.append(x[mask].mean(axis=0).tolist())
+
     return ClusterResponse(
         k=len(unique_labels),
         algorithm="hdbscan",
@@ -282,6 +301,11 @@ class ThemeResponse(BaseModel):
     scores: List[float]
 
 
+def _scores_for_raw(raw: dict) -> List[float]:
+    by_label = dict(zip(raw["labels"], raw["scores"]))
+    return [float(by_label.get(lbl, 0.0)) for lbl in THEME_LABELS]
+
+
 @app.post("/theme", response_model=ThemeResponse)
 def theme(req: ThemeRequest):
     clf = state["theme"]
@@ -297,15 +321,43 @@ def theme(req: ThemeRequest):
         text,
         candidate_labels=THEME_LABELS,
         hypothesis_template="This song is about {}.",
-        multi_label=True,
+        multi_label=False,
     )
-    # raw["labels"] is sorted by score; we re-align to THEME_LABELS order so
-    # downstream callers can index by position.
-    by_label = dict(zip(raw["labels"], raw["scores"]))
-    scores = [float(by_label.get(lbl, 0.0)) for lbl in THEME_LABELS]
-
     return ThemeResponse(
         model=THEME_MODEL,
         labels=THEME_LABELS,
-        scores=scores,
+        scores=_scores_for_raw(raw),
+    )
+
+
+class ThemeBatchRequest(BaseModel):
+    # Up to 30 lyrics texts per call — keeps each BART batch well within
+    # the 90-second reqwest timeout even on CPU-only pods.
+    texts: List[str] = Field(..., min_length=1, max_length=30)
+
+
+class ThemeBatchResponse(BaseModel):
+    model: str
+    labels: List[str]
+    per_text: List[List[float]]
+
+
+@app.post("/theme-batch", response_model=ThemeBatchResponse)
+def theme_batch(req: ThemeBatchRequest):
+    clf = state["theme"]
+    assert clf is not None, "theme model not loaded"
+    truncated = [t[:3500] for t in req.texts]
+    raw_list = clf(
+        truncated,
+        candidate_labels=THEME_LABELS,
+        hypothesis_template="This song is about {}.",
+        multi_label=False,
+    )
+    # Pipeline returns a dict for a single string, list for multiple.
+    if isinstance(raw_list, dict):
+        raw_list = [raw_list]
+    return ThemeBatchResponse(
+        model=THEME_MODEL,
+        labels=THEME_LABELS,
+        per_text=[_scores_for_raw(r) for r in raw_list],
     )

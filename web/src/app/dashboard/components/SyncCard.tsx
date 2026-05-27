@@ -6,11 +6,11 @@ import { STAGE_LABEL, type SyncStatus } from "../types";
 export function SyncCard({
   sync,
   onResync,
-  onQuickSync,
+  onSyncWithLimit,
 }: {
   sync: SyncStatus | null;
   onResync: () => void;
-  onQuickSync?: () => void;
+  onSyncWithLimit?: (n: number) => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -22,34 +22,7 @@ export function SyncCard({
   if (!sync) return null;
 
   if (sync.status === "done") {
-    return (
-      <section className="rounded-2xl border border-emerald-900/50 bg-emerald-950/20 px-6 py-4 flex items-center justify-between gap-3">
-        <div className="text-sm text-emerald-300">
-          Library synced{" "}
-          {sync.finished_at && (
-            <span className="text-emerald-300/60">
-              · {new Date(sync.finished_at).toLocaleString()}
-            </span>
-          )}
-        </div>
-        <div className="flex gap-2 flex-shrink-0">
-          {onQuickSync && (
-            <button
-              onClick={onQuickSync}
-              className="rounded-full border border-zinc-700 text-zinc-400 px-3 py-1 text-xs hover:bg-zinc-800/50"
-            >
-              Quick (200)
-            </button>
-          )}
-          <button
-            onClick={onResync}
-            className="rounded-full border border-emerald-700 text-emerald-300 px-3 py-1 text-xs hover:bg-emerald-900/30"
-          >
-            Resync
-          </button>
-        </div>
-      </section>
-    );
+    return <SyncDoneCard sync={sync} onResync={onResync} onSyncWithLimit={onSyncWithLimit} />;
   }
 
   if (sync.status === "failed") {
@@ -117,6 +90,58 @@ export function SyncCard({
         </span>
         {pct !== null && <span>{pct}%</span>}
       </div>
+    </section>
+  );
+}
+
+function SyncDoneCard({
+  sync,
+  onResync,
+  onSyncWithLimit,
+}: {
+  sync: SyncStatus;
+  onResync: () => void;
+  onSyncWithLimit?: (n: number) => void;
+}) {
+  const [limit, setLimit] = useState(200);
+
+  return (
+    <section className="rounded-2xl border border-emerald-900/50 bg-emerald-950/20 px-6 py-4 flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="text-sm text-emerald-300">
+          Library synced{" "}
+          {sync.finished_at && (
+            <span className="text-emerald-300/60">
+              · {new Date(sync.finished_at).toLocaleString()}
+            </span>
+          )}
+        </div>
+        <button
+          onClick={onResync}
+          className="rounded-full border border-emerald-700 text-emerald-300 px-3 py-1 text-xs hover:bg-emerald-900/30 flex-shrink-0"
+        >
+          Full Resync
+        </button>
+      </div>
+      {onSyncWithLimit && (
+        <div className="flex items-center gap-2">
+          <input
+            type="number"
+            min={1}
+            max={9999}
+            value={limit}
+            onChange={(e) => setLimit(Math.max(1, parseInt(e.target.value) || 1))}
+            className="w-20 rounded-full bg-black border border-zinc-700 px-3 py-1 text-xs text-white text-center focus:outline-none focus:border-zinc-500 tabular-nums"
+          />
+          <span className="text-xs text-zinc-500">tracks</span>
+          <button
+            onClick={() => onSyncWithLimit(limit)}
+            className="rounded-full border border-zinc-700 text-zinc-300 px-3 py-1 text-xs hover:bg-zinc-800/50"
+          >
+            Sync
+          </button>
+        </div>
+      )}
     </section>
   );
 }

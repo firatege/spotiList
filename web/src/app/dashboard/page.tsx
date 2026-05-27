@@ -564,7 +564,7 @@ function Dashboard() {
           error={error}
           sync={sync}
           onResync={() => startSync(true)}
-          onQuickSync={() => startSync(true, 200)}
+          onSyncWithLimit={(n) => startSync(true, n)}
           vibe={vibe}
           setVibe={setVibe}
           generating={generating}

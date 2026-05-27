@@ -13,7 +13,7 @@ export function LeftColumn({
   error,
   sync,
   onResync,
-  onQuickSync,
+  onSyncWithLimit,
   vibe,
   setVibe,
   generating,
@@ -34,7 +34,7 @@ export function LeftColumn({
   error: string | null;
   sync: SyncStatus | null;
   onResync: () => void;
-  onQuickSync: () => void;
+  onSyncWithLimit: (n: number) => void;
   vibe: string;
   setVibe: (v: string) => void;
   generating: boolean;
@@ -66,7 +66,7 @@ export function LeftColumn({
 
       {error && <p className="text-red-400 text-xs">{error}</p>}
 
-      <SyncCard sync={sync} onResync={onResync} onQuickSync={onQuickSync} />
+      <SyncCard sync={sync} onResync={onResync} onSyncWithLimit={onSyncWithLimit} />
 
       <section className="rounded-2xl border border-zinc-800 bg-zinc-950 p-5 flex flex-col gap-4">
         <div>

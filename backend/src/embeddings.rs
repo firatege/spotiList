@@ -109,6 +109,21 @@ impl EmbedderClient {
         }
         Ok(resp.json().await?)
     }
+
+    pub async fn theme_batch(&self, texts: Vec<String>) -> AppResult<ThemeBatchResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/theme-batch", self.base_url))
+            .json(&ThemeBatchRequest { texts })
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let s = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Upstream(format!("theme-batch failed: {s}: {body}")));
+        }
+        Ok(resp.json().await?)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +151,18 @@ pub struct ThemeResponse {
     pub model: String,
     pub labels: Vec<String>,
     pub scores: Vec<f32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ThemeBatchRequest {
+    pub texts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ThemeBatchResponse {
+    pub model: String,
+    pub labels: Vec<String>,
+    pub per_text: Vec<Vec<f32>>,
 }
 
 #[derive(Debug, Serialize)]

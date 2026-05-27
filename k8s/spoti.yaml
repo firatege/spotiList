@@ -7,8 +7,8 @@ metadata:
   namespace: feb
 type: Opaque
 stringData:
-  SPOTIFY_CLIENT_ID: "b03a83ca1b1d4cd7bb2508328122ef32"
-  SPOTIFY_CLIENT_SECRET: "dd8cc3762f294dafb8463f1cde76b86f"
+  SPOTIFY_CLIENT_ID: "d1f0f92d0c4e4406b0cc44df73d5af9f"
+  SPOTIFY_CLIENT_SECRET: "f1650b2a9d4f47ccb657d2e7237e245f"
   SPOTIFY_REDIRECT_URI: "https://spoti.byfeb.com/api/auth/callback"
   WEB_URL_AFTER_LOGIN: "https://spoti.byfeb.com/dashboard"
   SESSION_SECRET: "b9e5ca1833f4a05e82923c06b2e2ae32dd8a03f2c2eb241e294b9003f83a19e87a059c48923cc0eba91ec557036ad7af9e1c2d01205a349c2e2d21519cf3868e"
@@ -129,8 +129,9 @@ spec:
               path: /health
               port: 8000
             initialDelaySeconds: 60
-            periodSeconds: 10
-            failureThreshold: 30
+            timeoutSeconds: 10
+            periodSeconds: 15
+            failureThreshold: 40
           resources:
             requests:
               memory: 2Gi
@@ -215,6 +216,7 @@ spec:
       containers:
         - name: backend
           image: hub.umceko.com/byfeb/spoti-backend:nlp
+          imagePullPolicy: Always
           envFrom:
             - secretRef:
                 name: spoti-secrets
@@ -272,6 +274,7 @@ spec:
       containers:
         - name: web
           image: hub.umceko.com/byfeb/spoti-web:nlp
+          imagePullPolicy: Always
           env:
             - name: BACKEND_URL
               value: http://spoti-backend:8080

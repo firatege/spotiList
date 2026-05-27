@@ -61,6 +61,10 @@ impl ThemeVec {
         ]
     }
 
+    pub(crate) fn zero_pub(had_lyrics: bool) -> Self {
+        Self::zero(had_lyrics)
+    }
+
     fn zero(had_lyrics: bool) -> Self {
         Self {
             heartbreak: 0.0,
@@ -172,7 +176,7 @@ impl ThemeClient {
         }))
     }
 
-    async fn store(&self, id: &str, v: &ThemeVec, model: &str) -> AppResult<()> {
+    pub(crate) async fn store(&self, id: &str, v: &ThemeVec, model: &str) -> AppResult<()> {
         sqlx::query(
             "INSERT INTO track_theme \
                 (spotify_track_id, heartbreak, love, party, protest, spiritual, \
@@ -214,14 +218,12 @@ impl ThemeClient {
     }
 }
 
-/// Index `THEME_LABELS` into the embedder response by label name to insulate
-/// against ordering drift between client and server.
-fn build_vec(resp: &crate::embeddings::ThemeResponse) -> ThemeVec {
-    let mut by_label = std::collections::HashMap::with_capacity(resp.labels.len());
-    for (i, label) in resp.labels.iter().enumerate() {
-        if let Some(s) = resp.scores.get(i) {
-            by_label.insert(label.as_str(), *s);
-        }
+/// Build a ThemeVec from parallel label+score slices. Used for both single
+/// and batch responses so the label ordering never needs to match exactly.
+pub(crate) fn build_vec_from_scores(labels: &[String], scores: &[f32]) -> ThemeVec {
+    let mut by_label = std::collections::HashMap::with_capacity(labels.len());
+    for (label, &score) in labels.iter().zip(scores.iter()) {
+        by_label.insert(label.as_str(), score);
     }
     let get = |name: &str| by_label.get(name).copied().unwrap_or(0.0);
     ThemeVec {
@@ -239,9 +241,15 @@ fn build_vec(resp: &crate::embeddings::ThemeResponse) -> ThemeVec {
     }
 }
 
+/// Index `THEME_LABELS` into the embedder response by label name to insulate
+/// against ordering drift between client and server.
+fn build_vec(resp: &crate::embeddings::ThemeResponse) -> ThemeVec {
+    build_vec_from_scores(&resp.labels, &resp.scores)
+}
+
 /// Strip `[mm:ss.xx]` markers from LRC-format synced lyrics so the classifier
 /// sees only the lyric text.
-fn strip_synced_timestamps(s: &str) -> String {
+pub(crate) fn strip_synced_timestamps(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_bracket = false;
     for c in s.chars() {

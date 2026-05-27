@@ -14,7 +14,7 @@ use crate::AppState;
 
 /// Bumped whenever the embedding text format changes — appended to the
 /// embedder model id before caching so older entries get refreshed lazily.
-pub const TEXT_VERSION: &str = "v4-cache";
+pub const TEXT_VERSION: &str = "v6-cache";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrackLite {
@@ -166,18 +166,44 @@ async fn load_tags(
     pool: &crate::db::Pool,
     ids: &[String],
 ) -> sqlx::Result<HashMap<String, Vec<String>>> {
+    // Last.fm tags
     let rows = sqlx::query(
         "SELECT spotify_track_id, tags FROM track_tags WHERE spotify_track_id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
     .await?;
-    let mut out = HashMap::with_capacity(rows.len());
+    let mut out: HashMap<String, Vec<String>> = HashMap::with_capacity(ids.len());
     for r in rows {
         let id: String = r.try_get("spotify_track_id")?;
         let tags: Vec<String> = r.try_get("tags")?;
         out.insert(id, tags);
     }
+
+    // Spotify artist genres — merged in to strengthen genre signal
+    let artist_rows = sqlx::query(
+        "SELECT t.spotify_track_id, ag.genres \
+         FROM tracks t \
+         JOIN artist_genres ag ON ag.artist_id = ANY(t.artist_ids) \
+         WHERE t.spotify_track_id = ANY($1) AND ag.genres <> '{}'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+
+    for r in artist_rows {
+        let id: String = r.try_get("spotify_track_id")?;
+        let genres: Vec<String> = r.try_get("genres")?;
+        let entry = out.entry(id).or_default();
+        let mut seen: std::collections::HashSet<String> =
+            entry.iter().cloned().collect();
+        for g in genres {
+            if seen.insert(g.clone()) {
+                entry.push(g);
+            }
+        }
+    }
+
     Ok(out)
 }
 
