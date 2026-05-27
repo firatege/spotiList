@@ -13,6 +13,7 @@ pub mod model;
 pub mod playlists;
 pub mod routes;
 pub mod spotify;
+pub mod themes;
 pub mod user;
 pub mod youtube;
 
@@ -30,6 +31,7 @@ pub struct AppState {
     pub embedder: Arc<embeddings::EmbedderClient>,
     pub embedder_model: String,
     pub youtube: Arc<youtube::YoutubeClient>,
+    pub themes: Arc<themes::ThemeClient>,
     pub db: db::Pool,
     pub cookie_key: Key,
     pub cookie_secure: bool,
@@ -138,6 +140,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         embedder.clone(),
         pool.clone(),
     ));
+    let themes = Arc::new(themes::ThemeClient::new(embedder.clone(), pool.clone()));
 
     Ok(AppState {
         http: http.clone(),
@@ -160,6 +163,7 @@ pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
         embedder,
         embedder_model: cfg.embedder_model,
         youtube,
+        themes,
         db: pool,
         cookie_key,
         cookie_secure: cfg.cookie_secure,

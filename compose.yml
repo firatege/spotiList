@@ -20,6 +20,12 @@ services:
   embedder:
     build:
       context: ./embedder
+    environment:
+      # First run downloads models into the volume; subsequent runs hit the
+      # cache. We don't set TRANSFORMERS_OFFLINE because the safetensors-vs-
+      # bin checkpoint resolution can return None in offline mode and crash
+      # the BART loader.
+      HF_HUB_DISABLE_TELEMETRY: "1"
     volumes:
       - hf_cache:/cache/hf
     ports:

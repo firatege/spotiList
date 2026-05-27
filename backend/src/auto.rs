@@ -22,6 +22,31 @@ use crate::AppState;
 
 const SPOTIFY_API: &str = "https://api.spotify.com/v1";
 
+// Channel weights for the composite vibe vector. Default values; can be made
+// env-configurable later. Higher = channel pulls clustering harder.
+const WEIGHT_TAG: f32 = 1.2;
+const WEIGHT_EMOTION: f32 = 1.5;
+const WEIGHT_THEME: f32 = 1.5;
+const WEIGHT_BPM: f32 = 0.8;
+
+// HDBSCAN configuration.
+const MIN_CLUSTER_SIZE: i32 = 5;
+const MIN_SAMPLES: i32 = 3;
+
+// Two-level clustering: groups larger than this get KMeans force-split.
+const MAX_SPLIT_SIZE: usize = 60;
+
+// Reserved cluster index for the Wildcards / outliers bucket (HDBSCAN noise).
+const WILDCARDS_LABEL: i32 = -1;
+
+const THEME_LABELS: [&str; 10] = [
+    "heartbreak", "love", "party", "protest", "spiritual",
+    "nostalgia", "loneliness", "rebellion", "hope", "loss",
+];
+const EMOTION_LABELS: [&str; 7] = [
+    "joy", "sadness", "anger", "fear", "surprise", "disgust", "neutral",
+];
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/auto-playlists", get(list))
@@ -101,13 +126,27 @@ async fn regenerate(
         )));
     }
 
-    let matrix: Vec<Vec<f32>> = ordered.iter().map(|(_, _, e)| (*e).clone()).collect();
+    // Build the composite vibe vector per track: tag embedding (384d) +
+    // emotion (7d) + theme (10d) + bpm (1d), each scaled by a channel weight.
+    // Tracks missing emotion/theme/bpm get zero subvectors for those channels
+    // — they still cluster on tags. Total dim = 402.
+    let matrix: Vec<Vec<f32>> = ordered
+        .iter()
+        .map(|(id, _, tag_emb)| build_vibe_vector(id, tag_emb, &lib))
+        .collect();
 
-    // 2. Cluster via the embedder service
+    // 2. Cluster via the embedder service. Default to HDBSCAN; the embedder
+    // auto-falls-back to small k-means if HDBSCAN labels everything as noise.
     let cluster_resp: ClusterResponse = state
         .http
         .post(format!("{}/cluster", &state.embedder.base_url()))
-        .json(&json!({ "embeddings": matrix, "target_per_cluster": 25 }))
+        .json(&json!({
+            "embeddings": matrix,
+            "algorithm": "hdbscan",
+            "min_cluster_size": MIN_CLUSTER_SIZE,
+            "min_samples": MIN_SAMPLES,
+            "reassign_noise": false,
+        }))
         .send()
         .await?
         .json()
@@ -121,10 +160,54 @@ async fn regenerate(
         )));
     }
 
-    // 3. Group track indices by cluster
+    // 3. Group track indices by cluster. HDBSCAN may emit label -1 for
+    // outliers ("Wildcards") — we preserve that label as-is.
     let mut groups: HashMap<i32, Vec<usize>> = HashMap::new();
     for (idx, label) in cluster_resp.labels.iter().enumerate() {
         groups.entry(*label).or_default().push(idx);
+    }
+
+    // 3b. Iterative KMeans split: any group larger than MAX_SPLIT_SIZE gets
+    //     force-split by KMeans until all groups fit. Max 3 rounds guards
+    //     against pathological convergence. Wildcards (label -1) are split too
+    //     and their sub-clusters become real playlists; only a truly small
+    //     residual Wildcards group (≤ MAX_SPLIT_SIZE) stays as Wildcards.
+    let mut next_label: i32 = groups.keys().copied().filter(|&l| l >= 0).max().unwrap_or(-1) + 1;
+    for _ in 0..3 {
+        let large_labels: Vec<i32> = groups
+            .keys()
+            .copied()
+            .filter(|&l| groups[&l].len() > MAX_SPLIT_SIZE)
+            .collect();
+        if large_labels.is_empty() {
+            break;
+        }
+        for label in large_labels {
+            let indices = groups.remove(&label).unwrap();
+            let sub_matrix: Vec<Vec<f32>> = indices.iter().map(|&i| matrix[i].clone()).collect();
+            let sub_resp: ClusterResponse = state
+                .http
+                .post(format!("{}/cluster", &state.embedder.base_url()))
+                .json(&json!({
+                    "embeddings": sub_matrix,
+                    "algorithm": "kmeans",
+                    "target_per_cluster": MAX_SPLIT_SIZE,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+
+            let mut local_to_global: HashMap<i32, i32> = HashMap::new();
+            for (&sub_label, &orig_idx) in sub_resp.labels.iter().zip(indices.iter()) {
+                if !local_to_global.contains_key(&sub_label) {
+                    let global = if sub_label < 0 { WILDCARDS_LABEL } else { let l = next_label; next_label += 1; l };
+                    local_to_global.insert(sub_label, global);
+                }
+                let global = local_to_global[&sub_label];
+                groups.entry(global).or_default().push(orig_idx);
+            }
+        }
     }
 
     // 4. Wipe existing auto-playlists for this user
@@ -137,26 +220,78 @@ async fn regenerate(
     // 5. Build, name, and persist new playlists
     let mut summaries: Vec<AutoPlaylistSummary> = Vec::with_capacity(groups.len());
 
+    // Put real clusters first (ascending label), Wildcards last.
     let mut sorted_labels: Vec<i32> = groups.keys().copied().collect();
-    sorted_labels.sort();
+    sorted_labels.sort_by_key(|l| (*l == WILDCARDS_LABEL, *l));
+
+    // Name real clusters: theme+emotion as primary, c-TF-IDF tags as fallback.
+    let real_labels: Vec<i32> = sorted_labels
+        .iter()
+        .copied()
+        .filter(|l| *l != WILDCARDS_LABEL)
+        .collect();
+    let cluster_tag_lists: Vec<Vec<String>> = real_labels
+        .iter()
+        .map(|label| {
+            groups[label]
+                .iter()
+                .flat_map(|i| lib.tags.get(&ordered[*i].0).cloned().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    let ctfidf_names = state
+        .embedder
+        .name_clusters(&cluster_tag_lists, 3)
+        .await
+        .map_err(|e| AppError::Upstream(e.to_string()))?;
+    // Map label → best available name.
+    let label_to_name: HashMap<i32, String> = real_labels
+        .iter()
+        .zip(ctfidf_names.names.iter())
+        .map(|(label, cn)| {
+            let indices = &groups[label];
+            // Theme+emotion name (language-agnostic).
+            let vibe = vibe_name(indices, &ordered, &lib);
+            // c-TF-IDF name (good for English-tagged tracks).
+            let ctf = if cn.terms.len() >= 2 {
+                cn.name.clone()
+            } else {
+                String::new()
+            };
+            // Prefer c-TF-IDF when it has ≥2 distinct terms (rich tag coverage),
+            // otherwise fall back to theme+emotion.
+            let nm = if !ctf.is_empty() { ctf } else if !vibe.is_empty() { vibe } else { format!("Cluster {}", label + 1) };
+            (*label, nm)
+        })
+        .collect();
 
     for label in sorted_labels {
         let indices = &groups[&label];
         let cluster_tracks: Vec<&TrackLite> =
             indices.iter().map(|i| ordered[*i].1).collect();
-        let cluster_ids: Vec<String> =
-            indices.iter().map(|i| ordered[*i].0.clone()).collect();
 
-        let top_tags = top_tags_in_cluster(&cluster_ids, &lib.tags, 3);
-        let name = if top_tags.is_empty() {
-            format!("Cluster {}", label + 1)
+        let is_wildcards = label == WILDCARDS_LABEL;
+        let (name, description) = if is_wildcards {
+            (
+                "Wildcards".to_string(),
+                format!(
+                    "{} tracks that didn't fit any vibe — your eclectic side",
+                    cluster_tracks.len()
+                ),
+            )
         } else {
-            top_tags.join(" · ")
+            let nm = label_to_name
+                .get(&label)
+                .cloned()
+                .unwrap_or_else(|| format!("Cluster {}", label + 1));
+            (
+                nm,
+                format!(
+                    "{} tracks · auto-clustered from your liked songs",
+                    cluster_tracks.len()
+                ),
+            )
         };
-        let description = format!(
-            "{} tracks · auto-clustered from your liked songs",
-            cluster_tracks.len()
-        );
 
         let inserted: (Uuid,) = sqlx::query_as(
             "INSERT INTO auto_playlists (user_id, name, description, cluster_index, track_count) \
@@ -494,28 +629,113 @@ fn row_to_track(r: sqlx::postgres::PgRow) -> AppResult<TrackOut> {
     })
 }
 
-fn top_tags_in_cluster(
-    track_ids: &[String],
-    tags: &HashMap<String, Vec<String>>,
-    limit: usize,
-) -> Vec<String> {
-    let mut counts: HashMap<String, u32> = HashMap::new();
-    for id in track_ids {
-        if let Some(tag_list) = tags.get(id) {
-            for t in tag_list {
-                *counts.entry(t.to_lowercase()).or_insert(0) += 1;
-            }
-        }
-    }
-    let mut sorted: Vec<(String, u32)> = counts.into_iter().collect();
-    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    sorted.into_iter().take(limit).map(|(t, _)| t).collect()
-}
 
 #[derive(Debug, Deserialize)]
 struct ClusterResponse {
     k: i32,
+    #[allow(dead_code)]
+    algorithm: String,
     labels: Vec<i32>,
     #[allow(dead_code)]
     centroids: Vec<Vec<f32>>,
+    #[allow(dead_code)]
+    noise_count: i32,
+}
+
+/// Build the composite vibe vector for a track. Layout:
+///   [tag_emb (384) * W_TAG | emotion (7) * W_EMO | theme (10) * W_THEME | bpm (1) * W_BPM]
+/// Total dim = 402. Channels missing from the input maps contribute zeros
+/// (so a track without YT match still clusters on its tag embedding).
+/// Generate a human-readable cluster name from aggregated theme and emotion
+/// vectors. Returns empty string when no data is available.
+fn vibe_name(
+    indices: &[usize],
+    ordered: &[(String, &TrackLite, &Vec<f32>)],
+    lib: &crate::library::UserLibrary,
+) -> String {
+    let mut theme_sum = [0.0f32; 10];
+    let mut theme_n = 0usize;
+    let mut emotion_sum = [0.0f32; 7];
+    let mut emotion_n = 0usize;
+
+    for &i in indices {
+        let id = &ordered[i].0;
+        if let Some(th) = lib.themes.get(id) {
+            for (j, &v) in th.iter().enumerate() {
+                theme_sum[j] += v;
+            }
+            theme_n += 1;
+        }
+        if let Some(em) = lib.emotions.get(id) {
+            for (j, &v) in em.iter().enumerate() {
+                emotion_sum[j] += v;
+            }
+            emotion_n += 1;
+        }
+    }
+
+    // Top 2 themes with avg score > 0.08.
+    let mut parts: Vec<&str> = Vec::new();
+    if theme_n > 0 {
+        let mut scored: Vec<(usize, f32)> = theme_sum
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (i, s / theme_n as f32))
+            .collect();
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (idx, score) in scored.iter().take(2) {
+            if *score > 0.08 {
+                parts.push(THEME_LABELS[*idx]);
+            }
+        }
+    }
+
+    // Top non-neutral emotion with avg score > 0.15 as a modifier when it
+    // adds meaning (e.g. "nostalgia · sadness" vs just "nostalgia").
+    if emotion_n > 0 && parts.len() < 2 {
+        let top_em = emotion_sum
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 6) // skip "neutral"
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some((idx, &score)) = top_em {
+            if score / emotion_n as f32 > 0.15 {
+                let label = EMOTION_LABELS[idx];
+                if !parts.contains(&label) {
+                    parts.push(label);
+                }
+            }
+        }
+    }
+
+    parts.join(" · ")
+}
+
+fn build_vibe_vector(
+    track_id: &str,
+    tag_emb: &[f32],
+    lib: &crate::library::UserLibrary,
+) -> Vec<f32> {
+    let mut v: Vec<f32> = Vec::with_capacity(tag_emb.len() + 7 + 10 + 1);
+    // Tag channel.
+    v.extend(tag_emb.iter().map(|x| x * WEIGHT_TAG));
+    // Emotion channel.
+    if let Some(emo) = lib.emotions.get(track_id) {
+        v.extend(emo.iter().map(|x| x * WEIGHT_EMOTION));
+    } else {
+        v.extend(std::iter::repeat(0.0).take(7));
+    }
+    // Theme channel.
+    if let Some(theme) = lib.themes.get(track_id) {
+        v.extend(theme.iter().map(|x| x * WEIGHT_THEME));
+    } else {
+        v.extend(std::iter::repeat(0.0).take(10));
+    }
+    // BPM channel.
+    if let Some(bpm) = lib.bpm_norm.get(track_id) {
+        v.push(*bpm * WEIGHT_BPM);
+    } else {
+        v.push(0.0);
+    }
+    v
 }
